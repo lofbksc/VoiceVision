@@ -1,0 +1,18 @@
+# Secrets
+.env
+firmware/include/secrets.h
+
+# Photos and audio saved by receiver.py and smartspecs_receiver.py
+captures/
+Sessions/
+
+# PlatformIO
+firmware/.pio/
+firmware/.vscode/
+smartspecs/.pio/
+smartspecs/.vscode/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
