@@ -4,11 +4,11 @@ VoiceVision - Gemini test script.
 Sends one photo and one spoken question (WAV) to Google Gemini in a single
 request, then prints the text answer and how long the request took.
 
-Run:  python gemini_test.py
+Run:  python gemini_test.py          latest press saved by receiver.py in captures/
+      python gemini_test.py --test   the fixed files in test_assets/
 
-The relay server (smartspecs_receiver.py) imports make_client(), ask_gemini(),
-describe_image() and text_to_speech() from this file, so the Gemini code
-exists only once.
+receiver.py and smartspecs_receiver.py import make_client(), ask_gemini(),
+text_to_speech() and more from this file, so the Gemini code exists only once.
 """
 
 import base64
@@ -27,6 +27,15 @@ TEST_ASSETS_DIR = PROJECT_DIR / "test_assets"
 IMAGE_FILE = TEST_ASSETS_DIR / "test_image.jpg"
 AUDIO_FILE = TEST_ASSETS_DIR / "test_audio.wav"
 ENV_FILE = PROJECT_DIR / ".env"
+
+# Photos and recordings saved by receiver.py (photo_<time>.jpg, audio_<time>.wav)
+CAPTURES_DIR = PROJECT_DIR / "captures"
+# Real recordings are as long as the button was held: firmware MIN_RECORD_MS
+# to MAX_RECORD_SECONDS in config.h.
+CAPTURE_AUDIO_MIN_SECONDS = 0.5
+CAPTURE_AUDIO_MAX_SECONDS = 8.0
+# The glasses upload the photo and then the audio of one press within seconds.
+PAIR_WINDOW_SECONDS = 30
 
 # Required test file formats (same as what the glasses produce).
 IMAGE_WIDTH = 320
@@ -124,9 +133,9 @@ def jpeg_dimensions(data: bytes) -> tuple[int, int]:
 
 
 def validate_image(path: Path) -> bytes:
-    """Check the test image exists, is a 320x240 JPEG and under 20 KB."""
+    """Check the image exists, is a 320x240 JPEG and under 20 KB."""
     if not path.exists():
-        raise ValueError(f"Test image not found: {path}")
+        raise ValueError(f"Image not found: {path}")
     data = path.read_bytes()
     try:
         width, height = jpeg_dimensions(data)
@@ -145,10 +154,14 @@ def validate_image(path: Path) -> bytes:
     return data
 
 
-def validate_audio(path: Path) -> bytes:
-    """Check the test audio is a 16 kHz, 16-bit, mono PCM WAV of 2.5-3.5 s."""
+def validate_audio(
+    path: Path,
+    min_seconds: float = AUDIO_MIN_SECONDS,
+    max_seconds: float = AUDIO_MAX_SECONDS,
+) -> bytes:
+    """Check the audio is a 16 kHz, 16-bit, mono PCM WAV of min-max seconds."""
     if not path.exists():
-        raise ValueError(f"Test audio not found: {path}")
+        raise ValueError(f"Audio not found: {path}")
     try:
         with wave.open(str(path), "rb") as wav:
             rate = wav.getframerate()
@@ -165,10 +178,8 @@ def validate_audio(path: Path) -> bytes:
         problems.append(f"sample size is {bits}-bit (need {AUDIO_BITS})")
     if channels != AUDIO_CHANNELS:
         problems.append(f"it has {channels} channels (need mono)")
-    if not AUDIO_MIN_SECONDS <= seconds <= AUDIO_MAX_SECONDS:
-        problems.append(
-            f"it is {seconds:.2f} s long (need {AUDIO_MIN_SECONDS}-{AUDIO_MAX_SECONDS} s)"
-        )
+    if not min_seconds <= seconds <= max_seconds:
+        problems.append(f"it is {seconds:.2f} s long (need {min_seconds}-{max_seconds} s)")
     if problems:
         raise ValueError(f"{path.name}: " + "; ".join(problems) + ".")
     return path.read_bytes()
@@ -358,15 +369,75 @@ def load_settings() -> tuple[str, str]:
     return api_key, model
 
 
+def newest_first(pattern: str) -> list[Path]:
+    """Files in captures/ matching pattern, newest first."""
+    return sorted(CAPTURES_DIR.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def photo_for(audio: Path) -> Path | None:
+    """
+    The photo from the same button press as this recording: the newest one
+    saved up to PAIR_WINDOW_SECONDS before it. None if there is none.
+    """
+    audio_time = audio.stat().st_mtime
+    for photo in newest_first("photo_*.jpg"):
+        if 0 <= audio_time - photo.stat().st_mtime <= PAIR_WINDOW_SECONDS:
+            return photo
+    return None
+
+
+def latest_capture() -> tuple[Path, Path]:
+    """
+    Return (photo, audio) from the newest button press in captures/ that had a
+    spoken question. Raises ValueError if there is no such pair.
+    """
+    if not CAPTURES_DIR.is_dir():
+        raise ValueError(
+            f"No captures folder yet ({CAPTURES_DIR}).\n"
+            "Run receiver.py, then hold the glasses' button and speak."
+        )
+
+    recordings = newest_first("audio_*.wav")
+    if not recordings:
+        raise ValueError(
+            f"No recordings in {CAPTURES_DIR} yet.\n"
+            "Hold the glasses' button and speak (a short tap saves only a photo)."
+        )
+    audio = recordings[0]
+
+    # A photo newer than the audio came from a later short tap, which has no question.
+    later_taps = [p for p in newest_first("photo_*.jpg") if p.stat().st_mtime > audio.stat().st_mtime]
+    if later_taps:
+        print(f"Note: {later_taps[0].name} was a short tap (photo only); "
+              "using the newest press that had a question.")
+
+    photo = photo_for(audio)
+    if photo is None:
+        raise ValueError(
+            f"{audio.name} has no photo saved within {PAIR_WINDOW_SECONDS} s before it.\n"
+            "Was the camera working? Check the glasses' serial monitor."
+        )
+    return photo, audio
+
+
 def main() -> None:
-    # Check the test files first, so a bad file never costs an API request.
+    # Check the files first, so a bad file never costs an API request.
     try:
-        image_bytes = validate_image(IMAGE_FILE)
-        audio_bytes = validate_audio(AUDIO_FILE)
+        if "--test" in sys.argv[1:]:
+            image_file, audio_file = IMAGE_FILE, AUDIO_FILE
+            image_bytes = validate_image(image_file)
+            audio_bytes = validate_audio(audio_file)
+        else:
+            image_file, audio_file = latest_capture()
+            image_bytes = validate_image(image_file)
+            audio_bytes = validate_audio(
+                audio_file, CAPTURE_AUDIO_MIN_SECONDS, CAPTURE_AUDIO_MAX_SECONDS
+            )
     except ValueError as e:
         fail(str(e))
-    print(f"Image: {IMAGE_FILE.name}  OK ({len(image_bytes):,} bytes, {IMAGE_WIDTH}x{IMAGE_HEIGHT})")
-    print(f"Audio: {AUDIO_FILE.name}  OK ({len(audio_bytes):,} bytes, 16 kHz 16-bit mono)")
+    seconds = (len(audio_bytes) - 44) / (AUDIO_RATE * 2)  # minus the 44-byte WAV header
+    print(f"Image: {image_file.name}  OK ({len(image_bytes):,} bytes, {IMAGE_WIDTH}x{IMAGE_HEIGHT})")
+    print(f"Audio: {audio_file.name}  OK ({seconds:.1f} s, 16 kHz 16-bit mono)")
 
     api_key, model = load_settings()
     client = make_client(api_key)

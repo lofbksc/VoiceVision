@@ -40,11 +40,14 @@
 // Do NOT use D8, D9, D10 (microSD) - the build fails if you do.
 
 // Audio
-#define SAMPLE_RATE         16000  // Hz, mic and speaker
-#define MAX_RECORD_SECONDS  8
-#define MIN_RECORD_MS       500    // a press shorter than this is a photo-only tap
-#define PLAYBACK_GAIN       8      // boosts the quiet PDM mic on playback
-#define MAX_VOLUME_PERCENT  30     // loudness cap, protects the 1 W speaker
+#define MIC_SAMPLE_RATE       16000  // Hz (the speaker runs at 24 kHz, the rate of Gemini's speech)
+#define MAX_RECORD_SECONDS    8
+#define MIN_RECORD_MS         500    // a press shorter than this is a photo-only tap
+// Spoken answers. How loud they arrive is set by REPLY_BOOST_DB in receiver.py.
+// Speech at 100% stays well under the 1 W speaker's rating with the amp on
+// 3.3 V or the battery (not 5 V).
+#define REPLY_VOLUME_PERCENT  100
+#define BEEP_VOLUME_PERCENT   30     // start-up and error tones
 
 // Wi-Fi
 #define WIFI_CONNECT_TIMEOUT_MS  20000  // at power-up; the glasses still work offline after this

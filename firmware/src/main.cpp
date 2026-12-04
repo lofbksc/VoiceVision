@@ -1,7 +1,8 @@
 // VoiceVision firmware - Seeed XIAO ESP32-S3 Sense
 // Press the button: take a photo and start recording straight away.
-// Release: upload the photo; if you held it for at least MIN_RECORD_MS,
-// also upload the audio and play it back. Recording stops at MAX_RECORD_SECONDS.
+// Release: upload the photo; if you held it for at least MIN_RECORD_MS, also
+// upload the question and play the spoken answer that receiver.py sends back.
+// Recording stops at MAX_RECORD_SECONDS.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -35,21 +36,32 @@ static_assert(AMP_BCLK_PIN != AMP_LRC_PIN && AMP_BCLK_PIN != AMP_DIN_PIN &&
               AMP_BCLK_PIN != BUTTON_PIN && AMP_LRC_PIN != AMP_DIN_PIN &&
               AMP_LRC_PIN != BUTTON_PIN && AMP_DIN_PIN != BUTTON_PIN,
               "Two signals in config.h are assigned to the same pin");
-static_assert(MAX_VOLUME_PERCENT >= 0 && MAX_VOLUME_PERCENT <= 100,
-              "MAX_VOLUME_PERCENT must be 0-100");
+static_assert(REPLY_VOLUME_PERCENT >= 0 && REPLY_VOLUME_PERCENT <= 100,
+              "REPLY_VOLUME_PERCENT must be 0-100");
+static_assert(BEEP_VOLUME_PERCENT >= 0 && BEEP_VOLUME_PERCENT <= 100,
+              "BEEP_VOLUME_PERCENT must be 0-100");
 
-const size_t MAX_AUDIO_BYTES = SAMPLE_RATE * sizeof(int16_t) * MAX_RECORD_SECONDS;
-const size_t MIN_AUDIO_BYTES = SAMPLE_RATE * sizeof(int16_t) * MIN_RECORD_MS / 1000;
+// Spoken answers are 24 kHz 16-bit mono PCM, the rate Gemini's text-to-speech
+// makes (TTS_SAMPLE_RATE in gemini_test.py), so the speaker always runs at it
+const uint32_t SPEAKER_SAMPLE_RATE = 24000;
+const uint32_t MAX_REPLY_SECONDS = 30;     // longer answers are cut off
+
+const size_t MAX_AUDIO_BYTES = MIC_SAMPLE_RATE * sizeof(int16_t) * MAX_RECORD_SECONDS;
+const size_t MIN_AUDIO_BYTES = MIC_SAMPLE_RATE * sizeof(int16_t) * MIN_RECORD_MS / 1000;
+const size_t MAX_REPLY_BYTES = SPEAKER_SAMPLE_RATE * sizeof(int16_t) * MAX_REPLY_SECONDS;
 const size_t MIC_CHUNK_BYTES = 512;        // 16 ms of audio
 const size_t PLAY_FRAMES = 256;
 const uint32_t DEBOUNCE_MS = 30;           // ignore button contact bounce
-const int32_t VOLUME_LIMIT = 32767L * MAX_VOLUME_PERCENT / 100;
+const uint16_t HTTP_TIMEOUT_MS = 60000;    // Gemini + text-to-speech take a few seconds (max 65535)
+const uint32_t REPLY_STALL_MS = 5000;      // stop downloading if the answer stops arriving this long
+const int32_t BEEP_LEVEL = 32767L * BEEP_VOLUME_PERCENT / 100;
 
 I2SClass mic(I2S_NUM_0);      // PDM RX only works on port 0
 I2SClass speaker(I2S_NUM_1);
 
 uint8_t* audioBuffer = nullptr;
 size_t audioBytesRecorded = 0;
+int16_t* replyBuffer = nullptr;  // spoken answer, in PSRAM
 bool cameraReady = false;
 bool speakerReady = false;
 
@@ -77,29 +89,6 @@ bool ensureWiFi(uint32_t timeoutMs) {
   return true;
 }
 
-// Upload a photo or audio data to the Python receiver
-bool postBinary(const char* path, const uint8_t* data, size_t length, const char* contentType) {
-  if (!ensureWiFi(WIFI_RETRY_TIMEOUT_MS)) {
-    Serial.printf("Upload to %s skipped: no Wi-Fi.\n", path);
-    return false;
-  }
-  WiFiClient client;
-  HTTPClient http;
-  if (!http.begin(client, String(RECEIVER_URL) + path)) {
-    Serial.println("Could not connect to receiver.");
-    return false;
-  }
-  http.setTimeout(20000);
-  http.addHeader("Content-Type", contentType);
-  int code = http.POST((uint8_t*)data, length);
-  String response = http.getString();
-  Serial.printf("POST %s -> HTTP %d\n", path, code);
-  if (code < 0) Serial.println("Is receiver.py running, and is RECEIVER_URL in secrets.h right?");
-  if (response.length()) Serial.println(response);
-  http.end();
-  return code >= 200 && code < 300;
-}
-
 // Grab a photo; the caller uploads it and must call esp_camera_fb_return()
 camera_fb_t* capturePhoto() {
   if (!cameraReady) return nullptr;
@@ -117,7 +106,7 @@ void recordWhileButtonHeld() {
     return;
   }
   mic.setPinsPdmRx(MIC_CLK_PIN, MIC_DATA_PIN);
-  if (!mic.begin(I2S_MODE_PDM_RX, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+  if (!mic.begin(I2S_MODE_PDM_RX, MIC_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
     Serial.println("ERROR: Microphone initialization failed.");
     return;
   }
@@ -140,7 +129,7 @@ void recordWhileButtonHeld() {
   }
   mic.end();
   audioBytesRecorded &= ~((size_t)1);  // keep whole 16-bit samples
-  Serial.printf("Recording stopped: %.2f seconds%s\n", audioBytesRecorded / (SAMPLE_RATE * 2.0f),
+  Serial.printf("Recording stopped: %.2f seconds%s\n", audioBytesRecorded / (MIC_SAMPLE_RATE * 2.0f),
                 audioBytesRecorded >= MAX_AUDIO_BYTES ? " (time limit reached)" : "");
 }
 
@@ -162,12 +151,14 @@ void writeSilence() {
   writeStereo(stereo, PLAY_FRAMES);
 }
 
-// Short 440 Hz beep at the volume cap: confirms the amp and speaker work
-void playBeep() {
+// Tone at BEEP_VOLUME_PERCENT: 440 Hz at power-up, 220 Hz when no answer comes
+void playTone(float hz, uint32_t ms) {
+  if (!speakerReady) return;
   int16_t stereo[PLAY_FRAMES * 2];
-  for (size_t pos = 0; pos < SAMPLE_RATE / 3; pos += PLAY_FRAMES) {
+  size_t total = SPEAKER_SAMPLE_RATE * ms / 1000;
+  for (size_t pos = 0; pos < total; pos += PLAY_FRAMES) {
     for (size_t i = 0; i < PLAY_FRAMES; i++) {
-      int16_t s = VOLUME_LIMIT * sinf(2 * PI * 440 * (pos + i) / SAMPLE_RATE);
+      int16_t s = BEEP_LEVEL * sinf(2 * PI * hz * (pos + i) / SPEAKER_SAMPLE_RATE);
       stereo[i * 2] = stereo[i * 2 + 1] = s;
     }
     writeStereo(stereo, PLAY_FRAMES);
@@ -175,23 +166,71 @@ void playBeep() {
   writeSilence();
 }
 
-// Play the recorded mono audio: boost by PLAYBACK_GAIN, then scale to the volume cap
-void playRecordedAudio() {
-  if (!speakerReady) return;
-  Serial.println("Playing recorded audio...");
-  const int16_t* samples = (const int16_t*)audioBuffer;
-  size_t total = audioBytesRecorded / sizeof(int16_t);
+// Download the spoken answer (raw 24 kHz 16-bit mono PCM) into PSRAM, then play
+// it. Downloading it all first means a Wi-Fi hiccup can't break up the speech.
+bool playAnswer(HTTPClient& http) {
+  int length = http.getSize();  // Content-Length, -1 if missing
+  WiFiClient* stream = http.getStreamPtr();
+  if (length <= 0 || !stream) {
+    Serial.println("Empty answer: nothing to play.");
+    return false;
+  }
+  if (!replyBuffer || !speakerReady) {
+    Serial.println("ERROR: Can't play the answer (no PSRAM buffer or no speaker).");
+    return false;
+  }
+  size_t wanted = min((size_t)length, MAX_REPLY_BYTES);
+  if ((size_t)length > MAX_REPLY_BYTES)
+    Serial.printf("Answer is over %u seconds; playing the start only.\n", (unsigned)MAX_REPLY_SECONDS);
+  stream->setTimeout(REPLY_STALL_MS);
+  size_t got = stream->readBytes((uint8_t*)replyBuffer, wanted) & ~((size_t)1);
+  if (got < wanted) Serial.println("Answer download stopped early; playing what arrived.");
+
+  size_t total = got / sizeof(int16_t);
+  Serial.printf("Playing answer: %.1f seconds\n", total / (float)SPEAKER_SAMPLE_RATE);
   int16_t stereo[PLAY_FRAMES * 2];
   for (size_t pos = 0; pos < total; pos += PLAY_FRAMES) {
     size_t frames = min(PLAY_FRAMES, total - pos);
     for (size_t i = 0; i < frames; i++) {
-      int32_t s = constrain((int32_t)samples[pos + i] * PLAYBACK_GAIN, -32768, 32767);
-      stereo[i * 2] = stereo[i * 2 + 1] = s * MAX_VOLUME_PERCENT / 100;
+      int16_t s = (int32_t)replyBuffer[pos + i] * REPLY_VOLUME_PERCENT / 100;
+      stereo[i * 2] = stereo[i * 2 + 1] = s;
     }
     writeStereo(stereo, frames);
   }
   writeSilence();
-  Serial.println("Playback finished.");
+  Serial.println("Answer finished.");
+  return total > 0;
+}
+
+// Upload a photo or audio data to the Python receiver. With playReply, a 200
+// response is the spoken answer and is played; otherwise the receiver's text
+// response (status or error message) is printed. Returns true on success.
+bool postBinary(const char* path, const uint8_t* data, size_t length, const char* contentType,
+                bool playReply) {
+  if (!ensureWiFi(WIFI_RETRY_TIMEOUT_MS)) {
+    Serial.printf("Upload to %s skipped: no Wi-Fi.\n", path);
+    return false;
+  }
+  WiFiClient client;
+  HTTPClient http;
+  if (!http.begin(client, String(RECEIVER_URL) + path)) {
+    Serial.println("Could not connect to receiver.");
+    return false;
+  }
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.addHeader("Content-Type", contentType);
+  int code = http.POST((uint8_t*)data, length);
+  Serial.printf("POST %s -> HTTP %d\n", path, code);
+  bool ok = code >= 200 && code < 300;
+  if (ok && playReply) {
+    ok = playAnswer(http);
+  } else {
+    if (code < 0) Serial.println("Is receiver.py running, and is RECEIVER_URL in secrets.h right?");
+    String response = http.getString();
+    if (response.length()) Serial.println(response);
+  }
+  http.end();
+  return ok;
 }
 
 bool startCamera() {
@@ -253,17 +292,19 @@ void setup() {
 
   // Speaker first, so the beep plays even if the camera or Wi-Fi fails
   speaker.setPins(AMP_BCLK_PIN, AMP_LRC_PIN, AMP_DIN_PIN);
-  speakerReady = speaker.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT,
+  speakerReady = speaker.begin(I2S_MODE_STD, SPEAKER_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT,
                                I2S_SLOT_MODE_STEREO);
   if (speakerReady) {
     Serial.println("Speaker ready.");
-    playBeep();
+    playTone(440, 330);
   } else {
     Serial.println("WARNING: Speaker initialization failed.");
   }
 
   audioBuffer = (uint8_t*)(psramFound() ? ps_malloc(MAX_AUDIO_BYTES) : malloc(MAX_AUDIO_BYTES));
   if (!audioBuffer) Serial.println("WARNING: Audio buffer allocation failed.");
+  replyBuffer = (int16_t*)ps_malloc(MAX_REPLY_BYTES);  // 1.4 MB: needs PSRAM
+  if (!replyBuffer) Serial.println("WARNING: Answer buffer allocation failed. Enable PSRAM.");
 
   cameraReady = startCamera();
 
@@ -273,7 +314,7 @@ void setup() {
     Serial.println("Continuing offline; uploads will retry Wi-Fi.");
 
   Serial.printf("Receiver: %s\n", RECEIVER_URL);
-  Serial.println("Ready! Tap: photo only. Hold and talk: photo + voice, played back on release.");
+  Serial.println("Ready! Tap: photo only. Hold and ask a question: hear the answer after you let go.");
 }
 
 void loop() {
@@ -291,14 +332,16 @@ void loop() {
   if (!spoke) Serial.println("Short tap: photo only.");
 
   if (photo) {
-    bool ok = postBinary("/upload", photo->buf, photo->len, "image/jpeg");
+    bool ok = postBinary("/upload", photo->buf, photo->len, "image/jpeg", false);
     Serial.println(ok ? "Photo uploaded." : "Photo upload failed.");
     esp_camera_fb_return(photo);
   }
   if (spoke) {
-    bool ok = postBinary("/audio", audioBuffer, audioBytesRecorded, "application/octet-stream");
-    Serial.println(ok ? "Audio uploaded." : "Audio upload failed.");
-    playRecordedAudio();
+    Serial.println("Sending your question; the answer takes a few seconds...");
+    if (!postBinary("/audio", audioBuffer, audioBytesRecorded, "application/octet-stream", true)) {
+      Serial.println("No answer.");
+      playTone(220, 400);  // low tone: something went wrong (see the messages above)
+    }
   }
 
   while (buttonPressed()) delay(10);  // if the time limit hit while held, wait for release

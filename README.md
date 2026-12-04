@@ -76,8 +76,14 @@ Activate the virtual environment (the `Activate.ps1` / `source` line above),
 then run:
 
 ```
-python gemini_test.py
+python gemini_test.py          # newest button press saved in captures/ by receiver.py
+python gemini_test.py --test   # the fixed files in test_assets/
 ```
+
+With no option, it uses the newest recording in `captures/` and the photo
+from the same button press. Recordings may be 0.5 to 8 s long (the firmware's
+limits). If your last press was a short tap (photo only), it says so and uses
+the newest press that had a question.
 
 Example output (the answer wording and timing will differ):
 
